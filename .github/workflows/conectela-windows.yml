@@ -67,6 +67,25 @@ jobs:
       platform: ${{ matrix.job.platform }}
       target_version: Windows10
 
+  conferir:
+    name: Segredos e testes do Conectela
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Conferir os segredos
+        env:
+          SERVIDOR: ${{ secrets.CONECTELA_SERVIDOR }}
+          CHAVE: ${{ secrets.CONECTELA_CHAVE }}
+        run: test -n "$SERVIDOR" && test -n "$CHAVE"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+      - name: Testes
+        working-directory: libs/hbb_common
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          cargo +${{ env.RUST_VERSION }} test --lib -- test_conectela_padroes test_view_style_starts_adaptive
+
   build-for-windows-flutter:
     name: ${{ matrix.job.target }}
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
@@ -244,7 +263,11 @@ jobs:
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
 
       - name: Build rustdesk
+        env:
+          CONECTELA_SERVIDOR: ${{ secrets.CONECTELA_SERVIDOR }}
+          CONECTELA_CHAVE: ${{ secrets.CONECTELA_CHAVE }}
         run: |
+          if (-not $env:CONECTELA_SERVIDOR -or -not $env:CONECTELA_CHAVE) { throw 'faltam os segredos do servidor' }
           # Windows: build RustDesk
           # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
@@ -315,6 +338,7 @@ jobs:
         with:
           name: conectela-pasta-${{ matrix.job.arch }}
           path: rustdesk
+          retention-days: 1 # public repository: anyone can download it, and the server address is inside
 
       - name: Sign rustdesk files
         if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
@@ -340,4 +364,5 @@ jobs:
         with:
           name: conectela-portatil-${{ matrix.job.arch }}
           path: ./SignOutput/Conectela.exe
+          retention-days: 1 # public repository: anyone can download it, and the server address is inside
           if-no-files-found: error
