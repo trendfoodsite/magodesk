@@ -2,6 +2,7 @@
 // Uma conexão envia e a outra recebe, dentro do próprio programa.
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -28,6 +29,8 @@ class _ProvaState extends State<Prova> {
   RTCPeerConnection? _envia, _recebe;
   MediaStream? _voz, _tela;
   MediaStreamTrack? _vozRecebida;
+  List<MediaDeviceInfo> _mics = [];
+  String? _mic;
   bool _semRuido = true, _meOuvir = false, _ocupado = false;
   String _erro = '', _medidas = '';
   Timer? _relogio;
@@ -36,6 +39,11 @@ class _ProvaState extends State<Prova> {
   void initState() {
     super.initState();
     _video.initialize();
+    _tentar(() async {
+      final d = await navigator.mediaDevices.enumerateDevices();
+      _mics = d.where((x) => x.kind == 'audioinput').toList();
+      _mic = _mics.isEmpty ? null : _mics.first.deviceId;
+    });
     _relogio = Timer.periodic(const Duration(seconds: 1), (_) => _medir());
   }
 
@@ -71,9 +79,13 @@ class _ProvaState extends State<Prova> {
   Future<void> _fecharConexao() async {
     _video.srcObject = null;
     _vozRecebida = null;
-    await _envia?.close();
-    await _recebe?.close();
+    final antigas = [_envia, _recebe];
     _envia = _recebe = null;
+    for (final pc in antigas) {
+      // Nesta ordem: dispose() solta as faixas e close() tira a conexão do motor.
+      await pc?.dispose();
+      await pc?.close();
+    }
   }
 
   Future<void> _desligar() async {
@@ -107,9 +119,22 @@ class _ProvaState extends State<Prova> {
       }
     }
     await a.setLocalDescription(await a.createOffer());
-    await b.setRemoteDescription((await a.getLocalDescription())!);
+    // O volume é procurado pelo id da faixa, primeiro nas locais: a recebida precisa de outro id.
+    final oferta = (await a.getLocalDescription())!;
+    var sdp = oferta.sdp!;
+    for (final s in [_voz, _tela]) {
+      for (final t in s?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+        sdp = sdp.replaceAll(t.id!, 'r-${t.id}');
+      }
+    }
+    await b.setRemoteDescription(RTCSessionDescription(sdp, oferta.type));
     await b.setLocalDescription(await b.createAnswer());
     await a.setRemoteDescription((await b.getLocalDescription())!);
+    // O som da tela grava "sem anti-ruído" para o motor inteiro: religar a voz por último reaplica o dela.
+    for (final t in _voz?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+      t.enabled = false;
+      t.enabled = true;
+    }
     pronto = true;
     for (final c in paraA) {
       await a.addCandidate(c);
@@ -135,7 +160,11 @@ class _ProvaState extends State<Prova> {
       'audio': {
         'noiseSuppression': _semRuido,
         'echoCancellation': true,
-        'autoGainControl': true
+        'autoGainControl': true,
+        if (_mic != null)
+          'optional': [
+            {'sourceId': _mic}
+          ]
       },
       'video': false
     });
@@ -148,12 +177,22 @@ class _ProvaState extends State<Prova> {
       _tela = null;
       return _conectar();
     }
-    final fontes = await desktopCapturer.getSources(
-        types: [SourceType.Screen, SourceType.Window],
-        thumbnailSize: ThumbnailSize(320, 180));
-    if (!mounted) return;
-    final fonte = await showDialog<DesktopCapturerSource>(
-        context: context, builder: (_) => _Escolher(fontes));
+    // As miniaturas chegam depois da lista, por aviso.
+    final fotos = ValueNotifier<Map<String, Uint8List>>({});
+    final escuta = desktopCapturer.onThumbnailChanged.stream.listen((f) {
+      if (f.thumbnail != null) fotos.value = {...fotos.value, f.id: f.thumbnail!};
+    });
+    DesktopCapturerSource? fonte;
+    try {
+      final fontes = await desktopCapturer.getSources(
+          types: [SourceType.Screen, SourceType.Window],
+          thumbnailSize: ThumbnailSize(320, 180));
+      if (!mounted) return;
+      fonte = await showDialog<DesktopCapturerSource>(
+          context: context, builder: (_) => _Escolher(fontes, fotos));
+    } finally {
+      await escuta.cancel();
+    }
     if (fonte == null) return;
     _tela = await navigator.mediaDevices.getDisplayMedia({
       'video': {
@@ -171,15 +210,18 @@ class _ProvaState extends State<Prova> {
     if (pc != null) {
       try {
         for (final r in await pc.getStats()) {
-          if (r.type != 'inbound-rtp') continue;
           final v = r.values;
-          if (v['kind'] == 'video') {
+          if (r.type == 'inbound-rtp' && v['kind'] == 'video') {
             texto += '   Tela: ${v['frameWidth']}x${v['frameHeight']}, ${v['framesPerSecond'] ?? 0} quadros';
-          } else {
-            final nivel = ((v['audioLevel'] as num?) ?? 0) * 100;
-            final voz = v['trackIdentifier'] == _vozRecebida?.id;
-            texto += '   ${voz ? 'Voz' : 'Som da tela'}: ${nivel.toStringAsFixed(1)}%';
           }
+        }
+        // Medido em quem envia: o nível de quem recebe zera junto com o volume.
+        final minhas = _voz?.getAudioTracks().map((t) => t.id).toSet() ?? {};
+        for (final r in await _envia?.getStats() ?? <StatsReport>[]) {
+          final v = r.values;
+          if (r.type != 'media-source' || v['kind'] != 'audio') continue;
+          final nivel = ((v['audioLevel'] as num?) ?? 0) * 100;
+          texto += '   ${minhas.contains(v['trackIdentifier']) ? 'Voz' : 'Som da tela'}: ${nivel.toStringAsFixed(1)}%';
         }
       } catch (_) {
         // A conexão pode fechar no meio da medição.
@@ -219,6 +261,19 @@ class _ProvaState extends State<Prova> {
                   onPressed: _ocupado ? null : () => _tentar(_transmitir),
                   icon: const Icon(Icons.monitor),
                   label: Text(_tela == null ? 'Transmitir tela' : 'Parar transmissão')),
+              DropdownButton<String>(
+                  value: _mic,
+                  hint: const Text('Nenhum microfone'),
+                  onChanged: _ocupado
+                      ? null
+                      : (v) {
+                          setState(() => _mic = v);
+                          if (_voz != null) _tentar(_ligarMicrofone);
+                        },
+                  items: [
+                    for (final m in _mics)
+                      DropdownMenuItem(value: m.deviceId, child: Text(m.label))
+                  ]),
               FilterChip(
                   label: const Text('Tirar ruído'),
                   selected: _semRuido,
@@ -244,8 +299,9 @@ class _ProvaState extends State<Prova> {
 }
 
 class _Escolher extends StatelessWidget {
-  const _Escolher(this.fontes);
+  const _Escolher(this.fontes, this.fotos);
   final List<DesktopCapturerSource> fontes;
+  final ValueNotifier<Map<String, Uint8List>> fotos;
   @override
   Widget build(BuildContext context) => AlertDialog(
       backgroundColor: painel,
@@ -263,9 +319,14 @@ class _Escolher extends StatelessWidget {
                       onTap: () => Navigator.pop(context, f),
                       child: Column(children: [
                         Expanded(
-                            child: f.thumbnail == null || f.thumbnail!.isEmpty
-                                ? const Icon(Icons.monitor, size: 48)
-                                : Image.memory(f.thumbnail!, fit: BoxFit.contain)),
+                            child: ValueListenableBuilder(
+                                valueListenable: fotos,
+                                builder: (_, mapa, __) {
+                                  final foto = mapa[f.id] ?? f.thumbnail;
+                                  return foto == null || foto.isEmpty
+                                      ? const Icon(Icons.monitor, size: 48)
+                                      : Image.memory(foto, fit: BoxFit.contain, gaplessPlayback: true);
+                                })),
                         const SizedBox(height: 6),
                         Text(f.type == SourceType.Screen ? 'Tela: ${f.name}' : f.name,
                             maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
