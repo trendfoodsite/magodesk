@@ -74,6 +74,17 @@ class _ProvaState extends State<Prova> {
     await WebRTC.initialize(options: {'logSeverity': 'verbose'});
   }
 
+  // Só para teste: anota codec, taxa e quadros, e a cada 5 s guarda o quadro recebido em %TEMP%\captureFrame.png.
+  Future<void> _anotarVideo(RTCPeerConnection recebe) async {
+    final caminho = Platform.environment['CONECTELA_LOG'];
+    if (caminho == null || _tela == null) return;
+    for (final r in [...await _envia!.getStats(), ...await recebe.getStats()]) {
+      if (!r.type.endsWith('bound-rtp') || r.values['kind'] == 'audio' || r.type.startsWith('remote')) continue;
+      File(caminho).writeAsStringSync('VIDEO ${DateTime.now()} ${r.type} ${r.values}\n', mode: FileMode.append);
+    }
+    if (DateTime.now().second % 5 == 0) await _video.srcObject?.getVideoTracks().first.captureFrame();
+  }
+
   Future<void> _tentar(Future<void> Function() acao) async {
     if (_ocupado) return;
     setState(() {
@@ -144,7 +155,14 @@ class _ProvaState extends State<Prova> {
         await a.addTrack(t, s!);
       }
     }
+    await _preferirPlacaDeVideo(a);
     await _negociar(a, b);
+    try {
+      await _qualidadeDaTela(a);
+    } catch (e) {
+      // A voz não pode cair junto com a imagem.
+      _erro = 'A tela pode sair borrada: $e';
+    }
     pronto = true;
     for (final c in paraA) {
       await a.addCandidate(c);
@@ -153,6 +171,35 @@ class _ProvaState extends State<Prova> {
       await b.addCandidate(c);
     }
     await ligou.future.timeout(const Duration(seconds: 10));
+  }
+
+  // H265 usa a placa de vídeo. Quem não tiver suporte cai sozinho para o próximo da lista.
+  Future<void> _preferirPlacaDeVideo(RTCPeerConnection pc) async {
+    final nome = 'video/${Platform.environment['CONECTELA_CODEC'] ?? 'H265'}'.toLowerCase();
+    for (final t in await pc.getTransceivers()) {
+      if (t.sender.track?.kind != 'video') continue;
+      final todos = (await getRtpSenderCapabilities('video')).codecs ?? [];
+      bool preferido(RTCRtpCodecCapability c) => c.mimeType.toLowerCase() == nome;
+      await t.setCodecPreferences([...todos.where(preferido), ...todos.where((c) => !preferido(c))]);
+    }
+  }
+
+  // De fábrica o motor limita a 2,5 Mbps e encolhe a imagem: em 31/12/2026 chegou em 320x180.
+  Future<void> _qualidadeDaTela(RTCPeerConnection pc) async {
+    for (final s in await pc.getSenders()) {
+      if (s.track?.kind != 'video') continue;
+      final p = s.parameters..degradationPreference = RTCDegradationPreference.MAINTAIN_RESOLUTION;
+      for (final e in p.encodings ?? <RTCRtpEncoding>[]) {
+        // O plugin devolve zero ou vazio no que não foi definido, e o motor recusa esses valores de volta.
+        e
+          ..maxBitrate = 20000000
+          ..maxFramerate = 60
+          ..numTemporalLayers = 1
+          ..scalabilityMode = null
+          ..scaleResolutionDownBy = 1.0;
+      }
+      if (!await s.setParameters(p)) throw 'o motor recusou a qualidade da tela';
+    }
   }
 
   // O motor nasce com o tira-eco do Windows, que capta em 16 kHz, e só o solta com o microfone fechado.
@@ -205,11 +252,11 @@ class _ProvaState extends State<Prova> {
 
   Future<void> _negociar(RTCPeerConnection a, RTCPeerConnection b) async {
     await a.setLocalDescription(await a.createOffer());
-    // O volume é procurado pelo id da faixa, primeiro nas locais: a recebida precisa de outro id.
+    // O volume e a foto são procurados pelo id da faixa, primeiro nas locais: a recebida precisa de outro id.
     final oferta = (await a.getLocalDescription())!;
     var sdp = oferta.sdp!;
     for (final s in [_voz, _tela]) {
-      for (final t in s?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+      for (final t in s?.getTracks() ?? <MediaStreamTrack>[]) {
         sdp = sdp.replaceAll(t.id!, 'r-${t.id}');
       }
     }
@@ -218,15 +265,19 @@ class _ProvaState extends State<Prova> {
     // De fábrica a voz vai em 32 kbps e perde agudos; medido em 31/12/2026, 96 kbps preserva.
     final resposta = (await b.getLocalDescription())!;
     await a.setRemoteDescription(RTCSessionDescription(
-        resposta.sdp!.replaceAll('useinbandfec=1', 'useinbandfec=1;maxaveragebitrate=96000'), resposta.type));
+        resposta.sdp!
+            .replaceAll('useinbandfec=1', 'useinbandfec=1;maxaveragebitrate=96000')
+            // Só a linha do H265 tem tier-flag: começa em 4 Mbps em vez de 300 kbps, para não abrir borrado.
+            .replaceAllMapped(RegExp(r'a=fmtp:.*tier-flag=\d+'), (m) => '${m[0]};x-google-start-bitrate=4000'),
+        resposta.type));
   }
 
-  // O som da tela fica mudo aqui porque ele já sai na caixa deste mesmo PC.
+  // O som da tela fica mudo aqui porque ele já sai na caixa deste mesmo PC. Só o teste o liga.
   Future<void> _volumes() async {
     final voz = _vozRecebida;
     if (voz != null) await Helper.setVolume(_meOuvir ? 1 : 0, voz);
     for (final t in _video.srcObject?.getAudioTracks() ?? <MediaStreamTrack>[]) {
-      await Helper.setVolume(0, t);
+      await Helper.setVolume(Platform.environment['CONECTELA_SOM_TELA'] == null ? 0 : 1, t);
     }
   }
 
@@ -298,6 +349,7 @@ class _ProvaState extends State<Prova> {
             texto += '   Tela: ${v['frameWidth']}x${v['frameHeight']}, ${v['framesPerSecond'] ?? 0} quadros';
           }
         }
+        await _anotarVideo(pc);
         // Medido em quem envia: o nível de quem recebe zera junto com o volume.
         final minhas = _voz?.getAudioTracks().map((t) => t.id).toSet() ?? {};
         for (final r in await _envia?.getStats() ?? <StatsReport>[]) {
