@@ -28,7 +28,7 @@ class Prova extends StatefulWidget {
 
 class _ProvaState extends State<Prova> {
   final _video = RTCVideoRenderer();
-  RTCPeerConnection? _envia, _recebe;
+  RTCPeerConnection? _envia, _recebe, _motor;
   MediaStream? _voz, _tela;
   MediaStreamTrack? _vozRecebida;
   List<MediaDeviceInfo> _mics = [], _saidas = [];
@@ -112,6 +112,8 @@ class _ProvaState extends State<Prova> {
     await _soltar(_voz);
     await _soltar(_tela);
     _voz = _tela = null;
+    await _motor?.dispose();
+    await _motor?.close();
   }
 
   Future<void> _conectar() async {
@@ -136,7 +138,8 @@ class _ProvaState extends State<Prova> {
       await _volumes();
       if (mounted) setState(() {});
     };
-    for (final s in [_voz, _tela]) {
+    // A voz por último: o som da tela grava "sem anti-ruído" para o motor inteiro.
+    for (final s in [_tela, _voz]) {
       for (final t in s?.getTracks() ?? <MediaStreamTrack>[]) {
         await a.addTrack(t, s!);
       }
@@ -150,25 +153,53 @@ class _ProvaState extends State<Prova> {
       await b.addCandidate(c);
     }
     await ligou.future.timeout(const Duration(seconds: 10));
-    // Ao abrir a primeira conexão o motor volta para o microfone e a saída padrão do Windows: escolher de novo.
-    // E, ao tirar a voz do mudo, ele abre o microfone antes de ler os filtros e prende o tira-eco do Windows,
-    // que capta em 16 kHz. Mudo fecha o microfone; negociar de novo relê os filtros com ele fechado.
-    final sons = [...?_tela?.getAudioTracks(), ...?_voz?.getAudioTracks()];
-    for (final t in sons) {
-      t.enabled = false;
-    }
+  }
+
+  // O motor nasce com o tira-eco do Windows, que capta em 16 kHz, e só o solta com o microfone fechado.
+  // Uma conexão descartável faz isso antes da ligação; feito nela, o receptor atrasaria a voz.
+  Future<void> _prepararMotor() async {
+    if (_motor != null) return;
+    await _fecharConexao();
+    // Parada e aberta até o fim: sem nenhuma conexão, o motor recomeça do zero.
+    final motor = await createPeerConnection({});
+    // Sem a tela aqui: o som dela manteria o microfone aberto.
+    final tela = _tela;
+    _tela = null;
     try {
-      await _negociar(a, b);
-      final mic = _mic, saida = _saida;
-      if (mic != null) await Helper.selectAudioInput(mic);
-      if (saida != null) await _usarSaida(saida);
+      _voz = await _abrirMicrofone(false);
+      await _conectar();
+      for (final t in _voz!.getAudioTracks()) {
+        t.enabled = false;
+      }
+      await _negociar(_envia!, _recebe!);
+      _motor = motor;
     } finally {
-      // A voz por último: o som da tela grava "sem anti-ruído" para o motor inteiro.
-      for (final t in sons) {
-        t.enabled = true;
+      await _fecharConexao();
+      await _soltar(_voz);
+      _voz = null;
+      _tela = tela;
+      if (_motor == null) {
+        await motor.dispose();
+        await motor.close();
       }
     }
+    // Ao nascer, o motor também volta para a saída padrão do Windows.
+    final saida = _saida;
+    if (saida != null) await _usarSaida(saida);
   }
+
+  Future<MediaStream> _abrirMicrofone(bool filtros) => navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'noiseSuppression': filtros,
+          'echoCancellation': filtros,
+          'autoGainControl': filtros,
+          if (_mic != null)
+            'optional': [
+              {'sourceId': _mic}
+            ]
+        },
+        'video': false
+      });
 
   Future<void> _negociar(RTCPeerConnection a, RTCPeerConnection b) async {
     await a.setLocalDescription(await a.createOffer());
@@ -216,18 +247,8 @@ class _ProvaState extends State<Prova> {
   Future<void> _ligarMicrofone() async {
     await _soltar(_voz);
     _voz = null;
-    _voz = await navigator.mediaDevices.getUserMedia({
-      'audio': {
-        'noiseSuppression': _filtros,
-        'echoCancellation': _filtros,
-        'autoGainControl': _filtros,
-        if (_mic != null)
-          'optional': [
-            {'sourceId': _mic}
-          ]
-      },
-      'video': false
-    });
+    await _prepararMotor();
+    _voz = await _abrirMicrofone(_filtros);
     await _conectar();
   }
 
