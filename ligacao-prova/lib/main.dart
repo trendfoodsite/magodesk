@@ -29,9 +29,10 @@ class _ProvaState extends State<Prova> {
   RTCPeerConnection? _envia, _recebe;
   MediaStream? _voz, _tela;
   MediaStreamTrack? _vozRecebida;
-  List<MediaDeviceInfo> _mics = [];
-  String? _mic;
-  bool _semRuido = true, _meOuvir = false, _ocupado = false;
+  List<MediaDeviceInfo> _mics = [], _saidas = [];
+  String? _mic, _saida;
+  // Desligado de fábrica: medido em 31/12/2026, cada filtro deixa a voz limpa pior.
+  bool _filtros = false, _meOuvir = false, _ocupado = false;
   String _erro = '', _medidas = '';
   Timer? _relogio;
 
@@ -43,6 +44,8 @@ class _ProvaState extends State<Prova> {
       final d = await navigator.mediaDevices.enumerateDevices();
       _mics = d.where((x) => x.kind == 'audioinput').toList();
       _mic = _mics.isEmpty ? null : _mics.first.deviceId;
+      _saidas = d.where((x) => x.kind == 'audiooutput').toList();
+      await _parearSaida();
     });
     _relogio = Timer.periodic(const Duration(seconds: 1), (_) => _medir());
   }
@@ -153,14 +156,33 @@ class _ProvaState extends State<Prova> {
     }
   }
 
+  // Começa pela saída do mesmo aparelho do microfone. Sem par, fica a de comunicação do Windows.
+  Future<void> _parearSaida() async {
+    for (final m in _mics.where((m) => m.deviceId == _mic)) {
+      final i = m.label.indexOf('(');
+      if (i < 0) continue;
+      for (final s in _saidas.where((s) => s.label.endsWith(m.label.substring(i)))) {
+        return _usarSaida(s.deviceId);
+      }
+    }
+  }
+
+  Future<void> _usarSaida(String id) async {
+    await Helper.selectAudioOutput(id);
+    _saida = id;
+  }
+
   Future<void> _ligarMicrofone() async {
+    // O motor guarda a saída pela posição na lista, que muda ao plugar ou tirar um aparelho.
+    final saida = _saida;
+    if (saida != null) await _usarSaida(saida);
     await _soltar(_voz);
     _voz = null;
     _voz = await navigator.mediaDevices.getUserMedia({
       'audio': {
-        'noiseSuppression': _semRuido,
-        'echoCancellation': true,
-        'autoGainControl': true,
+        'noiseSuppression': _filtros,
+        'echoCancellation': _filtros,
+        'autoGainControl': _filtros,
         if (_mic != null)
           'optional': [
             {'sourceId': _mic}
@@ -268,19 +290,32 @@ class _ProvaState extends State<Prova> {
                       ? null
                       : (v) {
                           setState(() => _mic = v);
-                          if (_voz != null) _tentar(_ligarMicrofone);
+                          _tentar(() async {
+                            await _parearSaida();
+                            if (_voz != null) await _ligarMicrofone();
+                          });
                         },
                   items: [
                     for (final m in _mics)
                       DropdownMenuItem(value: m.deviceId, child: Text(m.label))
                   ]),
+              DropdownButton<String>(
+                  value: _saida,
+                  hint: const Text('Saída padrão do Windows'),
+                  onChanged: _ocupado
+                      ? null
+                      : (v) => _tentar(() => _usarSaida(v!)),
+                  items: [
+                    for (final s in _saidas)
+                      DropdownMenuItem(value: s.deviceId, child: Text(s.label))
+                  ]),
               FilterChip(
-                  label: const Text('Tirar ruído'),
-                  selected: _semRuido,
+                  label: const Text('Tirar ruído e eco'),
+                  selected: _filtros,
                   onSelected: _ocupado
                       ? null
                       : (v) {
-                          _semRuido = v;
+                          _filtros = v;
                           if (_voz != null) {
                             _tentar(_ligarMicrofone);
                           } else {
@@ -290,10 +325,12 @@ class _ProvaState extends State<Prova> {
               FilterChip(
                   label: const Text('Me ouvir'),
                   selected: _meOuvir,
-                  onSelected: (v) {
-                    setState(() => _meOuvir = v);
-                    _volumes();
-                  }),
+                  onSelected: _ocupado
+                      ? null
+                      : (v) {
+                          setState(() => _meOuvir = v);
+                          _tentar(_volumes);
+                        }),
             ]),
           ])));
 }
