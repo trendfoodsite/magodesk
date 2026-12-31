@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+// ignore: implementation_imports
+import 'package:flutter_webrtc/src/native/event_channel.dart';
 
 const verde = Color(0xFF0E9F6E), painel = Color(0xFF24252B);
 
@@ -39,8 +41,9 @@ class _ProvaState extends State<Prova> {
   @override
   void initState() {
     super.initState();
-    _video.initialize();
     _tentar(() async {
+      await _registrarMotor();
+      await _video.initialize();
       final d = await navigator.mediaDevices.enumerateDevices();
       _mics = d.where((x) => x.kind == 'audioinput').toList();
       _mic = _mics.isEmpty ? null : _mics.first.deviceId;
@@ -56,6 +59,19 @@ class _ProvaState extends State<Prova> {
     _desligar();
     _video.dispose();
     super.dispose();
+  }
+
+  // Só para teste: com CONECTELA_LOG=arquivo, grava ali o que o motor diz sobre o som.
+  Future<void> _registrarMotor() async {
+    final caminho = Platform.environment['CONECTELA_LOG'];
+    if (caminho == null) return;
+    final arquivo = File(caminho);
+    final som = RegExp('audio|aec|record|captur|SamplesPerSec|playout', caseSensitive: false);
+    FlutterWebRTCEventChannel.instance.handleEvents.stream.listen((d) {
+      final linha = '${d['onLogData']?['data'] ?? ''}';
+      if (som.hasMatch(linha)) arquivo.writeAsStringSync(linha, mode: FileMode.append);
+    });
+    await WebRTC.initialize(options: {'logSeverity': 'verbose'});
   }
 
   Future<void> _tentar(Future<void> Function() acao) async {
@@ -105,6 +121,10 @@ class _ProvaState extends State<Prova> {
     _recebe = b;
     final paraA = <RTCIceCandidate>[], paraB = <RTCIceCandidate>[];
     var pronto = false;
+    final ligou = Completer<void>();
+    a.onConnectionState = (e) {
+      if (e == RTCPeerConnectionState.RTCPeerConnectionStateConnected && !ligou.isCompleted) ligou.complete();
+    };
     a.onIceCandidate = (c) => pronto ? b.addCandidate(c) : paraB.add(c);
     b.onIceCandidate = (c) => pronto ? a.addCandidate(c) : paraA.add(c);
     b.onTrack = (e) async {
@@ -132,12 +152,10 @@ class _ProvaState extends State<Prova> {
     }
     await b.setRemoteDescription(RTCSessionDescription(sdp, oferta.type));
     await b.setLocalDescription(await b.createAnswer());
-    await a.setRemoteDescription((await b.getLocalDescription())!);
-    // O som da tela grava "sem anti-ruído" para o motor inteiro: religar a voz por último reaplica o dela.
-    for (final t in _voz?.getAudioTracks() ?? <MediaStreamTrack>[]) {
-      t.enabled = false;
-      t.enabled = true;
-    }
+    // De fábrica a voz vai em 32 kbps e perde agudos; medido em 31/12/2026, 96 kbps preserva.
+    final resposta = (await b.getLocalDescription())!;
+    await a.setRemoteDescription(RTCSessionDescription(
+        resposta.sdp!.replaceAll('useinbandfec=1', 'useinbandfec=1;maxaveragebitrate=96000'), resposta.type));
     pronto = true;
     for (final c in paraA) {
       await a.addCandidate(c);
@@ -145,10 +163,35 @@ class _ProvaState extends State<Prova> {
     for (final c in paraB) {
       await b.addCandidate(c);
     }
-    // Ao abrir a primeira conexão o motor volta para o microfone e a saída padrão do Windows: escolher de novo.
-    final mic = _mic, saida = _saida;
-    if (mic != null) await Helper.selectAudioInput(mic);
-    if (saida != null) await _usarSaida(saida);
+    await ligou.future.timeout(const Duration(seconds: 10));
+    await _acertarSom(a);
+  }
+
+  // Ao conectar, o motor volta para o microfone e a saída padrão do Windows, e só aceita trocar o
+  // tira-eco do Windows com a gravação parada: pausar, acertar e retomar.
+  Future<void> _acertarSom(RTCPeerConnection a) async {
+    final sons = (await a.getSenders()).where((s) => s.track?.kind == 'audio').toList();
+    Future<void> enviar(bool ativo) async {
+      for (final s in sons) {
+        final ok = await s.setParameters(RTCRtpParameters(
+            encodings: [RTCRtpEncoding(active: ativo, scaleResolutionDownBy: null)]));
+        if (!ok) throw 'o motor recusou ${ativo ? 'retomar' : 'pausar'} o som';
+      }
+    }
+
+    try {
+      await enviar(false);
+      // O som da tela grava "sem anti-ruído" para o motor inteiro: religar a voz por último reaplica o dela.
+      for (final t in _voz?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+        t.enabled = false;
+        t.enabled = true;
+      }
+      final mic = _mic, saida = _saida;
+      if (mic != null) await Helper.selectAudioInput(mic);
+      if (saida != null) await _usarSaida(saida);
+    } finally {
+      await enviar(true);
+    }
   }
 
   // O som da tela fica mudo aqui porque ele já sai na caixa deste mesmo PC.
