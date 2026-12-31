@@ -145,6 +145,10 @@ class _ProvaState extends State<Prova> {
     for (final c in paraB) {
       await b.addCandidate(c);
     }
+    // Ao abrir a primeira conexão o motor volta para o microfone e a saída padrão do Windows: escolher de novo.
+    final mic = _mic, saida = _saida;
+    if (mic != null) await Helper.selectAudioInput(mic);
+    if (saida != null) await _usarSaida(saida);
   }
 
   // O som da tela fica mudo aqui porque ele já sai na caixa deste mesmo PC.
@@ -173,9 +177,6 @@ class _ProvaState extends State<Prova> {
   }
 
   Future<void> _ligarMicrofone() async {
-    // O motor guarda a saída pela posição na lista, que muda ao plugar ou tirar um aparelho.
-    final saida = _saida;
-    if (saida != null) await _usarSaida(saida);
     await _soltar(_voz);
     _voz = null;
     _voz = await navigator.mediaDevices.getUserMedia({
