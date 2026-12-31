@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -37,10 +38,21 @@ class _ProvaState extends State<Prova> {
   bool _semRuido = false, _meOuvir = false, _ocupado = false;
   String _erro = '', _medidas = '';
   Timer? _relogio;
+  AppLifecycleListener? _aoSair;
 
   @override
   void initState() {
     super.initState();
+    // Fechar a janela com a ligação aberta quebra o programa: desliga antes, sem prender a janela.
+    _aoSair = AppLifecycleListener(onExitRequested: () async {
+      _relogio?.cancel();
+      try {
+        await _desligar().timeout(const Duration(seconds: 3));
+      } catch (_) {
+        // Fecha assim mesmo.
+      }
+      return AppExitResponse.exit;
+    });
     _tentar(() async {
       await _registrarMotor();
       await _video.initialize();
@@ -55,6 +67,7 @@ class _ProvaState extends State<Prova> {
 
   @override
   void dispose() {
+    _aoSair?.dispose();
     _relogio?.cancel();
     _desligar();
     _video.dispose();
@@ -123,8 +136,10 @@ class _ProvaState extends State<Prova> {
     await _soltar(_voz);
     await _soltar(_tela);
     _voz = _tela = null;
-    await _motor?.dispose();
-    await _motor?.close();
+    final motor = _motor;
+    _motor = null;
+    await motor?.dispose();
+    await motor?.close();
   }
 
   Future<void> _conectar() async {
