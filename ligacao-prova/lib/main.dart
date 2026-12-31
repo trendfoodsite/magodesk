@@ -33,8 +33,8 @@ class _ProvaState extends State<Prova> {
   MediaStreamTrack? _vozRecebida;
   List<MediaDeviceInfo> _mics = [], _saidas = [];
   String? _mic, _saida;
-  // Desligado de fábrica: medido em 31/12/2026, cada filtro deixa a voz limpa pior.
-  bool _filtros = false, _meOuvir = false, _ocupado = false;
+  // Desligado de fábrica: medido em 31/12/2026, a voz limpa sai melhor sem filtro.
+  bool _semRuido = false, _meOuvir = false, _ocupado = false;
   String _erro = '', _medidas = '';
   Timer? _relogio;
 
@@ -188,11 +188,13 @@ class _ProvaState extends State<Prova> {
     if (saida != null) await _usarSaida(saida);
   }
 
-  Future<MediaStream> _abrirMicrofone(bool filtros) => navigator.mediaDevices.getUserMedia({
+  Future<MediaStream> _abrirMicrofone(bool semRuido) => navigator.mediaDevices.getUserMedia({
         'audio': {
-          'noiseSuppression': filtros,
-          'echoCancellation': filtros,
-          'autoGainControl': filtros,
+          'noiseSuppression': semRuido,
+          // Medido em 31/12/2026 em 90 palavras: só ruído, 82 entendidas; com eco e volume juntos, 42.
+          // O tira-eco apaga a voz de quem está se ouvindo.
+          'echoCancellation': false,
+          'autoGainControl': false,
           if (_mic != null)
             'optional': [
               {'sourceId': _mic}
@@ -248,7 +250,7 @@ class _ProvaState extends State<Prova> {
     await _soltar(_voz);
     _voz = null;
     await _prepararMotor();
-    _voz = await _abrirMicrofone(_filtros);
+    _voz = await _abrirMicrofone(_semRuido);
     await _conectar();
   }
 
@@ -369,12 +371,12 @@ class _ProvaState extends State<Prova> {
                       DropdownMenuItem(value: s.deviceId, child: Text(s.label))
                   ]),
               FilterChip(
-                  label: const Text('Tirar ruído e eco'),
-                  selected: _filtros,
+                  label: const Text('Tirar ruído'),
+                  selected: _semRuido,
                   onSelected: _ocupado
                       ? null
                       : (v) {
-                          _filtros = v;
+                          _semRuido = v;
                           if (_voz != null) {
                             _tentar(_ligarMicrofone);
                           } else {
