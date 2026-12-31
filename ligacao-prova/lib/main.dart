@@ -66,7 +66,7 @@ class _ProvaState extends State<Prova> {
     final caminho = Platform.environment['CONECTELA_LOG'];
     if (caminho == null) return;
     final arquivo = File(caminho);
-    final som = RegExp('audio|aec|record|captur|SamplesPerSec|playout|hevc|h\\.?265|SetOutputType|SetInputType|encoder', caseSensitive: false);
+    final som = RegExp('audio|aec|record|captur|SamplesPerSec|playout|hevc|h\\.?265|SetOutputType|SetInputType', caseSensitive: false);
     FlutterWebRTCEventChannel.instance.handleEvents.stream.listen((d) {
       final linha = '${d['onLogData']?['data'] ?? ''}';
       if (som.hasMatch(linha)) arquivo.writeAsStringSync(linha, mode: FileMode.append);
@@ -193,7 +193,7 @@ class _ProvaState extends State<Prova> {
         // O plugin devolve zero ou vazio no que não foi definido, e o motor recusa esses valores de volta.
         e
           ..maxBitrate = 20000000
-          ..maxFramerate = int.parse(Platform.environment['CONECTELA_QUADROS'] ?? '60')
+          ..maxFramerate = 60
           ..numTemporalLayers = 1
           ..scalabilityMode = null
           ..scaleResolutionDownBy = 1.0;
