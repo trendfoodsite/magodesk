@@ -141,6 +141,36 @@ class _ProvaState extends State<Prova> {
         await a.addTrack(t, s!);
       }
     }
+    await _negociar(a, b);
+    pronto = true;
+    for (final c in paraA) {
+      await a.addCandidate(c);
+    }
+    for (final c in paraB) {
+      await b.addCandidate(c);
+    }
+    await ligou.future.timeout(const Duration(seconds: 10));
+    // Ao abrir a primeira conexão o motor volta para o microfone e a saída padrão do Windows: escolher de novo.
+    // E, ao tirar a voz do mudo, ele abre o microfone antes de ler os filtros e prende o tira-eco do Windows,
+    // que capta em 16 kHz. Mudo fecha o microfone; negociar de novo relê os filtros com ele fechado.
+    final sons = [...?_tela?.getAudioTracks(), ...?_voz?.getAudioTracks()];
+    for (final t in sons) {
+      t.enabled = false;
+    }
+    try {
+      await _negociar(a, b);
+      final mic = _mic, saida = _saida;
+      if (mic != null) await Helper.selectAudioInput(mic);
+      if (saida != null) await _usarSaida(saida);
+    } finally {
+      // A voz por último: o som da tela grava "sem anti-ruído" para o motor inteiro.
+      for (final t in sons) {
+        t.enabled = true;
+      }
+    }
+  }
+
+  Future<void> _negociar(RTCPeerConnection a, RTCPeerConnection b) async {
     await a.setLocalDescription(await a.createOffer());
     // O volume é procurado pelo id da faixa, primeiro nas locais: a recebida precisa de outro id.
     final oferta = (await a.getLocalDescription())!;
@@ -156,42 +186,6 @@ class _ProvaState extends State<Prova> {
     final resposta = (await b.getLocalDescription())!;
     await a.setRemoteDescription(RTCSessionDescription(
         resposta.sdp!.replaceAll('useinbandfec=1', 'useinbandfec=1;maxaveragebitrate=96000'), resposta.type));
-    pronto = true;
-    for (final c in paraA) {
-      await a.addCandidate(c);
-    }
-    for (final c in paraB) {
-      await b.addCandidate(c);
-    }
-    await ligou.future.timeout(const Duration(seconds: 10));
-    await _acertarSom(a);
-  }
-
-  // Ao conectar, o motor volta para o microfone e a saída padrão do Windows, e só aceita trocar o
-  // tira-eco do Windows com a gravação parada: pausar, acertar e retomar.
-  Future<void> _acertarSom(RTCPeerConnection a) async {
-    final sons = (await a.getSenders()).where((s) => s.track?.kind == 'audio').toList();
-    Future<void> enviar(bool ativo) async {
-      for (final s in sons) {
-        final ok = await s.setParameters(RTCRtpParameters(
-            encodings: [RTCRtpEncoding(active: ativo, scaleResolutionDownBy: null)]));
-        if (!ok) throw 'o motor recusou ${ativo ? 'retomar' : 'pausar'} o som';
-      }
-    }
-
-    try {
-      await enviar(false);
-      // O som da tela grava "sem anti-ruído" para o motor inteiro: religar a voz por último reaplica o dela.
-      for (final t in _voz?.getAudioTracks() ?? <MediaStreamTrack>[]) {
-        t.enabled = false;
-        t.enabled = true;
-      }
-      final mic = _mic, saida = _saida;
-      if (mic != null) await Helper.selectAudioInput(mic);
-      if (saida != null) await _usarSaida(saida);
-    } finally {
-      await enviar(true);
-    }
   }
 
   // O som da tela fica mudo aqui porque ele já sai na caixa deste mesmo PC.
